@@ -6,8 +6,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-categories = ['network-programming', 'embedded', 'no-std', 'algorithms', 'no-std::no-alloc']
-keywords = ['crdt', 'erasure-coding', 'fountain-code', 'mesh-networking', 'wireless']
+categories = ["network-programming", "embedded", "no-std", "algorithms", "no-std::no-alloc"]
+keywords = ["crdt", "erasure-coding", "fountain-code", "mesh-networking", "wireless"]
 
 [lib]
 path = "src/lib.rs"
