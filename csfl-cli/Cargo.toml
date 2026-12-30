@@ -1,0 +1,16 @@
+[package]
+name = "csfl-cli"
+description = "Command-line tools for csfl-sync: encode/decode objects, inspect frames, run simulations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "csfl"
+path = "src/main.rs"
+
+[dependencies]
+csfl-sync = { path = "../csfl-sync" }
+csfl-sim = { path = "../csfl-sim" }

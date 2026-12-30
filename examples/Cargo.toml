@@ -1,0 +1,18 @@
+# Examples live in their own crate so they can use std without a feature flag.
+[package]
+name = "csfl-sync-examples"
+publish = false
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[[example]]
+name = "two_nodes"
+path = "two_nodes.rs"
+
+[[example]]
+name = "persist"
+path = "persist.rs"
+
+[dependencies]
+csfl-sync = { path = "../csfl-sync" }

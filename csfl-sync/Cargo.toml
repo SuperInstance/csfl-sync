@@ -1,0 +1,24 @@
+[package]
+name = "csfl-sync"
+description = "Causal Semantic Fountain & Lattice Sync — radio-agnostic state convergence for extreme-range, lossy, low-bandwidth links"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+categories = ["no-std", "embedded", "network-programming", "encoding"]
+keywords = ["no_std", "ble", "lora", "coded-phy", "fountain", "crdt", "anti-entropy", "mesh"]
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+# Enables `std`-only conveniences (currently: nothing beyond tests). The core is `no_std` by default.
+std = []
+# Ed25519 public-key signatures (RFC 8032) + SHA-512, for a signed mode.
+# Off by default: it costs a few KiB of flash, which not every node needs.
+signing = []
+
+[dependencies]
+# Intentionally empty. The core is `core`-only: no serde, no rand, no heapless, no libm.
