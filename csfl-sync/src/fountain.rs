@@ -31,9 +31,14 @@
 //! bytes and `W = words_for(K)`. Example: `Decoder<256, 4, 192>` uses ~60 KiB
 //! and handles objects up to 49,152 bytes.
 //!
-//! Objects are limited to 64 KiB (`u16` length on the wire). Larger payloads
-//! are chunked by the application into several objects listed in a manifest
-//! object.
+//! Two limits bound an object body, and both are reported by the error
+//! messages: the `u16` length field on the wire caps a body at **65,535
+//! bytes** (not 64 KiB), and no object may span more than [`MAX_BLOCKS`]
+//! (1024) blocks. The effective ceiling for a link is therefore
+//! `min(65_535, 1024 × block_size)` bytes -- 65,535 B at block size 64 and
+//! above, but only 8,192 B on `lora-eu868-dr0` (8-byte blocks). Larger
+//! payloads are chunked by the application into several objects listed in a
+//! manifest object.
 
 use crate::hash::Tag;
 use crate::rng::{mix64, Xoshiro128PlusPlus};
@@ -85,7 +90,10 @@ impl core::fmt::Display for FountainError {
             FountainError::Empty => f.write_str("empty object"),
             FountainError::BlockSizeZero => f.write_str("block size is zero"),
             FountainError::TooManyBlocks { needed, max } => {
-                write!(f, "object needs {needed} blocks but max is {max}")
+                write!(
+                    f,
+                    "object needs {needed} blocks but this configuration allows {max} - chunk the object into {max} blocks or fewer, or use a link with larger blocks (object cap here is 1024 x block_size bytes)"
+                )
             }
             FountainError::BlockTooLarge { got, max } => {
                 write!(f, "droplet block size {got} exceeds decoder width {max}")
@@ -906,9 +914,50 @@ mod tests {
         keep: impl Fn(u32) -> bool,
         budget: u32,
     ) -> (usize, bool) {
+        // `Decoder<K, 16, B>` is `K × (8·16 + B + padding)` bytes, so the fixed
+        // `K = 1024` instantiation is ~400 KiB. A debug build also materialises
+        // `with_params`' return value on the caller's stack, so the peak is a
+        // multiple of that — more than a default test stack holds, which is what
+        // made this suite abort before 0.2.0. Each case gets the smallest
+        // instantiation that fits its blocks and its block size.
+        let k = len.div_ceil(bs.max(1));
+        if k <= 16 && bs <= 256 {
+            decode_at::<16, 256>(len, bs, p, keep, budget)
+        } else if k <= 128 && bs <= 128 {
+            decode_at::<128, 128>(len, bs, p, keep, budget)
+        } else if k <= 256 && bs <= 256 {
+            decode_at::<256, 256>(len, bs, p, keep, budget)
+        } else if bs <= 64 {
+            decode_at::<1024, 64>(len, bs, p, keep, budget)
+        } else if bs <= 192 {
+            decode_at::<1024, 192>(len, bs, p, keep, budget)
+        } else {
+            decode_at::<1024, 256>(len, bs, p, keep, budget)
+        }
+    }
+
+    /// Construct the decoder in its own frame and hand back only the pointer, so
+    /// a 1024-row decoder is copied once into the heap instead of sitting in the
+    /// test's frame for the whole run.
+    fn boxed_decoder<const K: usize, const B: usize>(
+        len: usize,
+        bs: usize,
+        tag: Tag,
+        p: SolitonParams,
+    ) -> std::boxed::Box<Decoder<K, 16, B>> {
+        std::boxed::Box::new(Decoder::<K, 16, B>::with_params(len, bs, tag, p).unwrap())
+    }
+
+    fn decode_at<const K: usize, const B: usize>(
+        len: usize,
+        bs: usize,
+        p: SolitonParams,
+        keep: impl Fn(u32) -> bool,
+        budget: u32,
+    ) -> (usize, bool) {
         let body = body_of(len);
         let enc = Encoder::<16>::with_params(&body, bs, p).unwrap();
-        let mut dec = Decoder::<1024, 16, 256>::with_params(len, bs, enc.tag(), p).unwrap();
+        let mut dec = boxed_decoder::<K, B>(len, bs, enc.tag(), p);
         let mut buf = [0u8; 256];
         let mut used = 0;
         for id in 0..budget {
@@ -1193,10 +1242,16 @@ mod tests {
     }
 
     /// Overhead with the shipped defaults. Run with `--nocapture` to see it.
+    ///
+    /// The largest case uses 64-byte blocks rather than 192: the decoder's
+    /// memory is `K × (8·W + B)` bytes and a debug build copies that return
+    /// value several times, so `k = 1024` at `B = 192` needs a raised test
+    /// stack. The overhead curve is a function of `k` and the loss rate, not of
+    /// the block size, so this keeps the measurement and the default-stack run.
     #[test]
     fn overhead_with_defaults() {
         std::eprintln!("droplets needed / k  (mean over 8 trials), params {:?}", DEFAULT_PARAMS);
-        for &(k, bs) in &[(16usize, 32usize), (64, 64), (256, 192), (1024, 192)] {
+        for &(k, bs) in &[(16usize, 32usize), (64, 64), (256, 192), (1024, 64)] {
             let len = k * bs;
             let mut line = std::format!("  k={k:4}:");
             for &loss in &[0u32, 500, 700, 900] {
@@ -1212,10 +1267,14 @@ mod tests {
 
     /// Parameter sweep used to choose [`DEFAULT_PARAMS`]. Ignored by default:
     /// run with `cargo test --release sweep_params -- --ignored --nocapture`.
+    ///
+    /// `k = 1024` runs at 64-byte blocks for the same reason as
+    /// [`overhead_with_defaults`]: the decoder's footprint is `K × (8·W + B)`
+    /// and the block size is not what the sweep is measuring.
     #[test]
     #[ignore]
     fn sweep_params() {
-        for &(k, bs) in &[(16usize, 32usize), (64, 64), (256, 192), (1024, 192)] {
+        for &(k, bs) in &[(16usize, 32usize), (64, 64), (256, 192), (1024, 64)] {
             let len = k * bs;
             std::eprintln!("--- k={k}");
             for &c in &[8u32, 12, 16, 24, 32] {

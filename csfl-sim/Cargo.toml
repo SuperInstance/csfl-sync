@@ -1,6 +1,8 @@
 [package]
 name = "csfl-sim"
 description = "Deterministic lossy-mesh simulator for csfl-sync"
+# Simulator, not part of the shipped library: never published to crates.io.
+publish = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true

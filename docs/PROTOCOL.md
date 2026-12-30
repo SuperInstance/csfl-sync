@@ -95,7 +95,8 @@ stamp `(wall, origin)`. INDIRECT cells are always last-writer-wins on the tag.
 ```
 7..15   u64   tag          object content tag: first 8 bytes (LE) of SHA-256(body)
 15..19  u32   id           droplet id; ids < k are the raw blocks
-19..21  u16   obj_len      object length in bytes (objects are ≤ 64 KiB)
+19..21  u16   obj_len      object length in bytes (max 65,535 -- a u16 field,
+                           which is 65,535 B, not 64 KiB)
 21      u8    block_size   bytes of payload in this frame
 22..    bytes data[block_size]
 ```
@@ -270,8 +271,11 @@ Measured overhead (received droplets per block, mean of 8 trials):
 | 256 | 1.14 | 1.08 | 1.02 |
 | 1024 | 1.14 | 1.08 | 1.02 |
 
-Larger objects are chunked by the application into several objects listed in a
-manifest object.
+One object holds at most 65,535 bytes (the `u16` field), and at most 1024
+blocks -- so the real ceiling on a link is `min(65_535, 1024 × block_size)`
+bytes: 8,192 B on `lora-eu868-dr0`, 65,535 B on any link with 64-byte blocks
+or larger. Larger payloads are chunked by the application into several objects
+listed in a manifest object.
 
 ## Scheduler
 

@@ -2,7 +2,9 @@
 //!
 //! ```text
 //! csfl encode <file> [--link NAME] [--overhead PCT]   object → droplet frames (hex, one per line)
+//! csfl encode <file> --split [BYTES]                large file → chunked frames + manifest lines
 //! csfl decode                                       hex frames (stdin) → object (stdout)
+//! csfl decode --reassemble OUT                      manifest + chunked frames → verified file
 //! csfl frames [--link NAME]                         annotated example frames of every kind
 //! csfl airtime --link NAME --bytes N                airtime for a frame
 //! csfl sim <scenario> [--seed N] [--json]           run a simulator scenario
@@ -14,7 +16,8 @@ use std::io::{Read, Write};
 use std::process::ExitCode;
 
 use csfl_sim::scenarios;
-use csfl_sync::fountain::{Decoder, Encoder, Ingest};
+use csfl_sync::fountain::{Decoder, Encoder, Ingest, MAX_BLOCKS};
+use csfl_sync::hash::sha256;
 use csfl_sync::link::{self, LinkProfile};
 use csfl_sync::recipe::{Prior, SeqPrior};
 use csfl_sync::store::MergeOp;
@@ -43,8 +46,18 @@ const HELP: &str = "csfl — csfl-sync tools
   csfl encode <file> [--link NAME] [--overhead PCT]
       Encode a file into fountain droplet frames, one hex frame per line.
       --overhead is extra repair droplets beyond the systematic set (default 25).
+      An object is at most min(65535, 1024 x block_size) bytes; bigger files
+      need --split (or a link with larger blocks).
+  csfl encode <file> --split [BYTES] [--link NAME] [--overhead PCT]
+      Chunk a file that does not fit one object, at BYTES per chunk (default:
+      the link's own ceiling). Emits one object per chunk plus manifest lines
+      ('# csfl-split 1 bytes … chunks … sha256 …' and '# chunk i of n …'),
+      which csfl decode --reassemble verifies. The wire format is unchanged.
   csfl decode
       Read hex frames (one per line) on stdin; write the reconstructed object to stdout.
+  csfl decode --reassemble OUT
+      Read a --split stream (manifest + frames) on stdin and write the whole
+      file to OUT, checking every chunk tag and the SHA-256 of the result.
   csfl frames [--link NAME]
       Print one annotated example of every frame kind.
   csfl airtime --link NAME --bytes N
@@ -62,7 +75,7 @@ const HELP: &str = "csfl — csfl-sync tools
 fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("encode") => cmd_encode(&args[1..]),
-        Some("decode") => cmd_decode(),
+        Some("decode") => cmd_decode(&args[1..]),
         Some("frames") => cmd_frames(&args[1..]),
         Some("airtime") => cmd_airtime(&args[1..]),
         Some("links") => cmd_links(),
@@ -100,19 +113,29 @@ fn profile_from(args: &[String]) -> Result<LinkProfile, String> {
     }
 }
 
-fn cmd_encode(args: &[String]) -> Result<(), String> {
-    let path = args.first().ok_or("encode needs a file path")?;
-    let body = std::fs::read(path).map_err(|e| e.to_string())?;
-    if body.is_empty() {
-        return Err("file is empty".into());
-    }
-    if body.len() > u16::MAX as usize {
-        return Err(format!("file is {} bytes; objects are limited to 64 KiB (chunk it)", body.len()));
-    }
-    let p = profile_from(args)?;
-    let bs = if p.block_size() == 0 { 64 } else { p.block_size() };
-    let overhead_pct: u32 = flag(args, "--overhead").map(|v| v.parse().map_err(|_| "bad --overhead")).transpose()?.unwrap_or(25);
-    let enc = Encoder::<16>::new(&body, bs).map_err(|e| e.to_string())?;
+/// Largest body one object can carry: the `u16` length field on the wire. That
+/// is 65535 bytes — a byte less than 64 KiB, so "64 KiB" is not the limit.
+const WIRE_MAX_OBJ: usize = u16::MAX as usize;
+
+/// Effective object ceiling on a link: the smaller of the `u16` wire length and
+/// the fountain code's block budget, `MAX_BLOCKS × block_size` (so
+/// `lora-eu868-dr0`, with 8-byte blocks, tops out at 8192 bytes).
+fn object_cap(block_size: usize) -> usize {
+    WIRE_MAX_OBJ.min(MAX_BLOCKS * block_size.max(1))
+}
+
+/// Over-limit error: both caps, the size in hand, and the way out.
+fn too_big(len: usize, block_size: usize, link: &str) -> String {
+    let cap = object_cap(block_size);
+    format!(
+        "file is {len} bytes, which does not fit one object: the u16 wire length allows {WIRE_MAX_OBJ} bytes and link {link} (block size {block_size}) caps an object at {cap} bytes = min({WIRE_MAX_OBJ}, {MAX_BLOCKS} x {block_size}); split it (csfl encode --split) or use a link with larger blocks"
+    )
+}
+
+/// Encode one object body as droplet frames, one hex frame per line on `out`.
+fn emit_object(out: &mut impl Write, body: &[u8], p: &LinkProfile, bs: usize, overhead_pct: u32) -> Result<(), String> {
+    debug_assert!(body.len() <= WIRE_MAX_OBJ, "caller must enforce the object cap first");
+    let enc = Encoder::<16>::new(body, bs).map_err(|e| e.to_string())?;
     let k = enc.k();
     let total = k + (k * overhead_pct as usize + 99) / 100;
     eprintln!(
@@ -126,8 +149,6 @@ fn cmd_encode(args: &[String]) -> Result<(), String> {
         p.name,
         p.app_bytes
     );
-    let stdout = std::io::stdout();
-    let mut out = std::io::BufWriter::new(stdout.lock());
     let mut block = [0u8; 192];
     let mut frame = [0u8; 260];
     for id in 0..total as u32 {
@@ -136,13 +157,95 @@ fn cmd_encode(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("{e} (link SDU too small for block size {bs})"))?;
         writeln!(out, "{}", hex(&frame[..n])).map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+/// The file argument: the first token that is neither a flag nor a flag's
+/// value, so `encode FILE --split` and `encode --split FILE` both work.
+fn positional(args: &[String]) -> Option<&str> {
+    let value_flags = ["--link", "--overhead", "--split"];
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if value_flags.contains(&a) {
+            if let Some(v) = args.get(i + 1) {
+                let is_value = !v.starts_with('-') && (a != "--split" || v.parse::<usize>().is_ok());
+                if is_value {
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(a);
+    }
+    None
+}
+
+fn cmd_encode(args: &[String]) -> Result<(), String> {
+    let path = positional(args).ok_or("encode needs a file path")?;
+    let body = std::fs::read(path).map_err(|e| e.to_string())?;
+    if body.is_empty() {
+        return Err("file is empty".into());
+    }
+    let p = profile_from(args)?;
+    let bs = if p.block_size() == 0 { 64 } else { p.block_size() };
+    let overhead_pct: u32 = flag(args, "--overhead").map(|v| v.parse().map_err(|_| "bad --overhead")).transpose()?.unwrap_or(25);
+    let cap = object_cap(bs);
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    if !args.iter().any(|a| a == "--split") {
+        if body.len() > cap {
+            return Err(too_big(body.len(), bs, p.name));
+        }
+        emit_object(&mut out, &body, &p, bs, overhead_pct)?;
+        return out.flush().map_err(|e| e.to_string());
+    }
+    // --split [BYTES]: chunk at the link's ceiling, or at a smaller requested size.
+    let chunk = match flag(args, "--split") {
+        Some(v) => match v.parse::<usize>() {
+            Ok(0) => return Err("--split needs a chunk size of at least 1 byte".into()),
+            Ok(n) => n.min(cap),
+            Err(_) => cap,
+        },
+        None => cap,
+    };
+    let n = body.len().div_ceil(chunk);
+    writeln!(
+        out,
+        "# csfl-split 1 bytes={} chunks={} chunk_bytes={} sha256={}",
+        body.len(),
+        n,
+        chunk,
+        hex(&sha256(&body))
+    )
+    .map_err(|e| e.to_string())?;
+    for (i, part) in body.chunks(chunk).enumerate() {
+        writeln!(out, "# chunk {i} of {n} bytes={} tag={:016x}", part.len(), csfl_sync::Tag::of(part).0)
+            .map_err(|e| e.to_string())?;
+        emit_object(&mut out, part, &p, bs, overhead_pct)?;
+    }
     out.flush().map_err(|e| e.to_string())
 }
 
-fn cmd_decode() -> Result<(), String> {
+fn cmd_decode(args: &[String]) -> Result<(), String> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input).map_err(|e| e.to_string())?;
-    let mut dec: Option<Decoder<1024, 16, 192>> = None;
+    match flag(args, "--reassemble") {
+        Some(path) => reassemble(&input, path),
+        None => single_object(&input),
+    }
+}
+
+/// The single-object path: every droplet on stdin belongs to one object.
+fn single_object(input: &str) -> Result<(), String> {
+    // ~400 KiB, so it lives on the heap.
+    let mut dec: Option<Box<Decoder<1024, 16, 192>>> = None;
     let mut fed = 0;
     for line in input.lines() {
         let line = line.trim();
@@ -154,7 +257,7 @@ fn cmd_decode() -> Result<(), String> {
         let wire::Frame::Droplet { tag, id, obj_len, block_size, data, .. } = f else {
             return Err("frame is not a Droplet".into());
         };
-        let d = dec.get_or_insert_with(|| Decoder::new(obj_len as usize, block_size as usize, csfl_sync::Tag(tag)).unwrap());
+        let d = dec.get_or_insert_with(|| Box::new(Decoder::new(obj_len as usize, block_size as usize, csfl_sync::Tag(tag)).unwrap()));
         if d.tag().0 != tag {
             return Err(format!("mixing droplets of two objects: {:016x} then {tag:016x}", d.tag().0));
         }
@@ -171,6 +274,139 @@ fn cmd_decode() -> Result<(), String> {
     let n = d.finish(&mut body).map_err(|e| format!("decode failed: {e:?}"))?;
     std::io::stdout().write_all(&body[..n]).map_err(|e| e.to_string())
 }
+
+/// `csfl decode --reassemble`: consume a `csfl encode --split` stream —
+/// manifest comment lines plus hex frames — and write the whole file to `path`,
+/// checking every chunk tag and the SHA-256 of the result. Chunks arrive in
+/// manifest order and the frames are ordinary droplets: the wire format is
+/// untouched.
+fn reassemble(input: &str, path: &str) -> Result<(), String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut said_bytes: Option<usize> = None;
+    let mut said_sha: Option<[u8; 32]> = None;
+    let mut said_chunks = 0usize;
+    let mut done = 0usize;
+    let mut want: Option<(usize, u64)> = None;
+    let mut cur: Option<Box<Decoder<1024, 16, 192>>> = None;
+    for line in input.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(m) = line.strip_prefix('#') {
+            let m = m.trim();
+            if let Some(rest) = m.strip_prefix("csfl-split") {
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                for tok in toks {
+                    if let Some(v) = tok.strip_prefix("bytes=") {
+                        said_bytes = Some(v.parse().map_err(|_| "csfl-split: bad bytes")?);
+                    } else if let Some(v) = tok.strip_prefix("chunks=") {
+                        said_chunks = v.parse().unwrap_or(0);
+                    } else if let Some(v) = tok.strip_prefix("sha256=") {
+                        said_sha = Some(parse_sha(v)?);
+                    }
+                }
+            } else if let Some(rest) = m.strip_prefix("chunk ") {
+                drain_chunk(&mut out, &mut cur, &want, &mut done)?;
+                want = Some(parse_chunk_line(rest)?);
+            } else if !m.starts_with("object") {
+                return Err(format!("unrecognised manifest line: {m}"));
+            }
+            continue;
+        }
+        let bytes = unhex(line)?;
+        let f = wire::parse(&bytes).map_err(|e| format!("bad frame: {e}"))?;
+        let wire::Frame::Droplet { tag, id, obj_len, block_size, data, .. } = f else {
+            return Err("frame is not a Droplet".into());
+        };
+        if let Some((_, t)) = want {
+            if t != tag {
+                return Err(format!("chunk frame tag {tag:016x} does not match the manifest tag {t:016x}"));
+            }
+        }
+        let d = cur.get_or_insert_with(|| Box::new(Decoder::new(obj_len as usize, block_size as usize, csfl_sync::Tag(tag)).unwrap()));
+        d.ingest(id, data).map_err(|e| e.to_string())?;
+    }
+    drain_chunk(&mut out, &mut cur, &want, &mut done)?;
+    if want.is_none() && said_chunks == 0 {
+        return Err("no csfl-split manifest on input: encode with --split, or drop --reassemble".into());
+    }
+    if said_chunks != done {
+        return Err(format!("reassembled {done} of {said_chunks} chunks: the stream is incomplete"));
+    }
+    if let Some(n) = said_bytes {
+        if out.len() != n {
+            return Err(format!("reassembled {} bytes, manifest says {n}", out.len()));
+        }
+    }
+    let got = sha256(&out);
+    if let Some(w) = said_sha {
+        if got != w {
+            return Err(format!("sha256 mismatch: got {}, manifest says {}", hex(&got), hex(&w)));
+        }
+    }
+    std::fs::write(path, &out).map_err(|e| e.to_string())?;
+    eprintln!("reassembled {} bytes from {done} chunk(s) -> {path} (sha256 {})", out.len(), hex(&got));
+    Ok(())
+}
+
+/// Finish the chunk in progress: check it decoded, check it against its
+/// manifest line, and append its bytes to `out`.
+fn drain_chunk(
+    out: &mut Vec<u8>,
+    cur: &mut Option<Box<Decoder<1024, 16, 192>>>,
+    want: &Option<(usize, u64)>,
+    done: &mut usize,
+) -> Result<(), String> {
+    let Some(mut d) = cur.take() else {
+        return Ok(());
+    };
+    if !d.is_complete() {
+        return Err(format!("chunk incomplete after its frames: rank {}/{}; feed more droplets", d.rank(), d.k()));
+    }
+    let mut body = vec![0u8; d.len()];
+    let n = d.finish(&mut body).map_err(|e| format!("decode failed: {e:?}"))?;
+    if let Some((len, tag)) = *want {
+        if n != len {
+            return Err(format!("chunk decoded to {n} bytes, manifest says {len}"));
+        }
+        if d.tag().0 != tag {
+            return Err(format!("chunk tag {:016x}, manifest says {tag:016x}", d.tag().0));
+        }
+    }
+    out.extend_from_slice(&body[..n]);
+    *done += 1;
+    Ok(())
+}
+
+/// `<i> of <n> bytes=<len> tag=<hex>` from a `# chunk` manifest line.
+fn parse_chunk_line(rest: &str) -> Result<(usize, u64), String> {
+    let mut len: Option<usize> = None;
+    let mut tag: Option<u64> = None;
+    for tok in rest.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("bytes=") {
+            len = Some(v.parse().map_err(|_| "chunk line: bad byte count".to_string())?);
+        } else if let Some(v) = tok.strip_prefix("tag=") {
+            tag = Some(u64::from_str_radix(v, 16).map_err(|_| "chunk line: bad tag".to_string())?);
+        }
+    }
+    let len = len.ok_or_else(|| "chunk line: no byte count".to_string())?;
+    let tag = tag.ok_or_else(|| "chunk line: no tag".to_string())?;
+    Ok((len, tag))
+}
+
+/// 64 hex characters → 32 bytes.
+fn parse_sha(v: &str) -> Result<[u8; 32], String> {
+    if v.len() != 64 {
+        return Err("sha256 in manifest must be 64 hex characters".into());
+    }
+    let mut d = [0u8; 32];
+    for (i, b) in d.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&v[2 * i..2 * i + 2], 16).map_err(|_| "bad sha256 hex in manifest")?;
+    }
+    Ok(d)
+}
+
 
 fn cmd_frames(args: &[String]) -> Result<(), String> {
     let p = profile_from(args)?;
@@ -286,4 +522,123 @@ fn cmd_sweep(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Caps measured by fleet quest 420 (r2-t1) on the shipped profiles: the
+    /// wire limit is the u16 length (65535), not 64 KiB, and small-block links
+    /// hit the 1024-block budget first.
+    #[test]
+    fn object_cap_is_min_of_wire_length_and_block_budget() {
+        assert_eq!(WIRE_MAX_OBJ, 65535, "the cap is the u16 field, not 64 KiB");
+        assert_eq!(WIRE_MAX_OBJ, 64 * 1024 - 1);
+        assert_eq!(object_cap(192), 65535, "ble-ext-adv and friends");
+        assert_eq!(object_cap(64), 65535, "1024 x 64 = 65536 is still capped by u16");
+        assert_eq!(object_cap(8), 8192, "lora-eu868-dr0");
+        let dr0 = link::profile_by_name("lora-eu868-dr0").expect("dr0 profile");
+        assert_eq!(dr0.block_size(), 8);
+        assert_eq!(object_cap(dr0.block_size()), 8192);
+        let dr5 = link::profile_by_name("lora-eu868-dr5").expect("dr5 profile");
+        assert_eq!(object_cap(dr5.block_size()), 65535);
+    }
+
+    #[test]
+    fn over_limit_message_is_exact_and_actionable() {
+        let e = too_big(66560, 192, "ble-ext-adv");
+        assert!(e.contains("66560 bytes"), "{e}");
+        assert!(e.contains("65535"), "{e}");
+        assert!(e.contains("min(65535, 1024 x 192)"), "{e}");
+        assert!(e.contains("--split"), "{e}");
+        assert!(!e.contains("64 KiB"), "the old wording was wrong: {e}");
+        let dr0 = too_big(64512, 8, "lora-eu868-dr0");
+        assert!(dr0.contains("8192 bytes"), "{dr0}");
+    }
+
+    #[test]
+    fn splitting_a_63_kib_file_at_the_cap_keeps_every_byte() {
+        // 420's 63 KiB roundtrip file is over dr0's ceiling; chunking at the
+        // cap keeps every byte and leaves each chunk encodable.
+        let cap = object_cap(8);
+        let data = vec![7u8; 63 * 1024];
+        let sizes: Vec<usize> = data.chunks(cap).map(|c| c.len()).collect();
+        assert_eq!(sizes.iter().sum::<usize>(), 63 * 1024);
+        assert_eq!(sizes.len(), 8);
+        assert!(sizes.iter().all(|s| *s <= cap && *s <= WIRE_MAX_OBJ));
+    }
+
+    /// `--split` may come before or after the file; the path must not be
+    /// mistaken for a flag value (it was, briefly, in 0.2.0 development).
+    #[test]
+    fn file_argument_survives_flag_order() {
+        let cases: Vec<Vec<String>> = [
+            ["big.bin"].as_slice(),
+            &["big.bin", "--split"],
+            &["--split", "big.bin"],
+            &["--split", "50000", "big.bin"],
+            &["--link", "lora-eu868-dr0", "big.bin", "--overhead", "40"],
+            &["--split"],
+        ]
+        .iter()
+        .map(|c| c.iter().map(|s| s.to_string()).collect())
+        .collect();
+        let got: Vec<Option<&str>> = cases.iter().map(|c| positional(c)).collect();
+        assert_eq!(
+            got,
+            vec![Some("big.bin"), Some("big.bin"), Some("big.bin"), Some("big.bin"), Some("big.bin"), None]
+        );
+    }
+
+    /// End-to-end contract for the manifest format: the `--split` lines plus
+    /// systematic droplets must reassemble, tag-check and hash-check.
+    #[test]
+    fn split_stream_reassembles_and_verifies() {
+        let bs = 8usize;
+        let cap = object_cap(bs);
+        let body: Vec<u8> = (0..20000usize).map(|i| (i % 251) as u8).collect();
+        let n = body.len().div_ceil(cap);
+        let mut stream = format!(
+            "# csfl-split 1 bytes={} chunks={n} chunk_bytes={cap} sha256={}\n",
+            body.len(),
+            hex(&sha256(&body))
+        );
+        for (i, part) in body.chunks(cap).enumerate() {
+            stream.push_str(&format!("# chunk {i} of {n} bytes={} tag={:016x}\n", part.len(), csfl_sync::Tag::of(part).0));
+            let enc = Encoder::<16>::new(part, bs).unwrap();
+            let mut blk = vec![0u8; bs];
+            let mut frame = vec![0u8; 260];
+            for id in 0..enc.k() as u32 {
+                enc.droplet(id, &mut blk);
+                let m = wire::build_droplet(&mut frame, 1, enc.tag().0, id, part.len() as u16, bs as u8, &blk, wire::TTL_DEFAULT)
+                    .unwrap();
+                stream.push_str(&hex(&frame[..m]));
+                stream.push('\n');
+            }
+        }
+        let path = std::env::temp_dir().join(format!("csfl-reassemble-{}.bin", std::process::id()));
+        let r = reassemble(&stream, &path.display().to_string());
+        let got = std::fs::read(&path);
+        let _ = std::fs::remove_file(&path);
+        r.expect("reassemble should succeed");
+        assert_eq!(got.expect("output file should exist"), body);
+    }
+
+    /// A malformed or truncated manifest must be refused, never silently
+    /// written out short.
+    #[test]
+    fn bad_manifest_is_refused() {
+        let path = std::env::temp_dir().join(format!("csfl-bad-manifest-{}.bin", std::process::id()));
+        let p = path.display().to_string();
+        let e = reassemble("# csfl-split 1 bytes=8 chunks=1 sha256=deadbeef\n", &p).unwrap_err();
+        assert!(e.contains("64 hex"), "{e}");
+        let e2 = reassemble(
+            "# csfl-split 1 bytes=8 chunks=1 sha256=0000000000000000000000000000000000000000000000000000000000000000\n",
+            &p,
+        )
+        .unwrap_err();
+        assert!(e2.contains("incomplete"), "{e2}");
+        assert!(!path.exists(), "nothing must be written on failure");
+    }
 }

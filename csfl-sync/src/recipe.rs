@@ -353,7 +353,8 @@ pub const SEQ_MAX_RUN: u32 = 32;
 /// | 1    | MODULO  | `len` values, each `next_below(stride)`                               | base, `2..=255`   |
 /// | 2    | RUNS    | runs of `symbol = next_below(stride)`, each `1 + next_below(32)` long, cut at `len` | alphabet size, `2..=255` |
 ///
-/// `len` must be in `1..=65535` (objects are at most 64 KiB).
+/// `len` must be in `1..=65535` -- the wire's `u16` object length, so the
+/// ceiling is 65,535 bytes, not 64 KiB.
 ///
 /// **What this prior is for.** It demonstrates the mechanism honestly. The
 /// bodies are pseudo-random, and the only reason a 4 KiB body costs 23 bytes

@@ -5,7 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation.workspace = true
+homepage.workspace = true
 authors.workspace = true
+readme = "README.md"
 categories = ["network-programming", "embedded", "no-std", "algorithms", "no-std::no-alloc"]
 keywords = ["crdt", "erasure-coding", "fountain-code", "mesh-networking", "wireless"]
 
