@@ -28,10 +28,10 @@
 //! | [`hash`] | SHA-256 and content tags |
 //! | [`sha512`] | SHA-512, used by the `signing` feature |
 //! | [`crc`] | CRC-16/CCITT-FALSE frame trailer |
-//! | [`clock`] | Hybrid logical clocks with node-id tiebreak |
+//! | [`clock`] | Hybrid logical clocks with node-id tiebreak — the account's HLC reference (wire spec + KAT) |
 //! | [`fountain`] | Systematic LT code: encoder, pivoted decoder, decoder pool |
 //! | [`wire`] | The frame kinds: beacon, record, droplet, index, want, recipe |
-//! | [`link`] | Eight measured link profiles (SDU budget + airtime model) |
+//! | [`link`] | Eight measured link profiles (SDU budget + airtime model), plus CAN FD via the `canfd` feature |
 //! | [`store`] | Lattice cells (LWW / Max / Or) and content-addressed object store |
 //! | [`node`] | The protocol engine: apply frames, decide what to send next |
 //! | [`persist`] | Crash-safe, CRC-guarded store snapshots |

@@ -14,5 +14,5 @@ name = "csfl"
 path = "src/main.rs"
 
 [dependencies]
-csfl-sync = { path = "../csfl-sync" }
+csfl-sync = { path = "../csfl-sync", features = ["canfd"] }
 csfl-sim = { path = "../csfl-sim" }

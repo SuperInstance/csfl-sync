@@ -65,11 +65,13 @@ It also shows where the hard problems are — honestly:
 ## Quick start
 
 ```bash
-cargo test --release                 # 228 unit + regression tests, no network needed
+cargo test --release                 # 250 unit + regression tests, no network needed
 cargo run --release -p csfl-cli -- links
 cargo run --release -p csfl-cli -- sim static --seed 1
 cargo run --release -p csfl-cli -- sim-sweep rx --seed 1
 cargo run --release -p csfl-cli -- frames --link lora-eu868-dr3
+cargo run --release -p csfl-cli -- hlc now --node 7        # the account's HLC reference stamp
+cargo run --release -p csfl-cli -- links                   # includes canfd-500k-2m (CLI builds with `canfd`)
 
 # Encode a file for a real radio, decode it back from the hex frames
 cargo run --release -p csfl-cli -- encode photo.jpg --link ble-ext-adv-lr-s8 > frames.hex
@@ -145,11 +147,11 @@ A `DecoderPool<K, W, B, N>` costs about `N · K · (B + 8·W)` bytes;
 ├───────────────────────────────────────────────────────────────┤
 │ wire     Beacon · Record · Droplet · Recipe · Index · Want      │
 ├───────────────────────────────────────────────────────────────┤
-│ link     LinkProfile: SDU budget + airtime model (BLE, LoRa)   │
+│ link     LinkProfile: SDU budget + airtime (BLE/LoRa/+canfd)  │
 │ hal      RadioTransport trait · lock-free SPSC ring            │
 │ energy   airtime duty-cycle budget · energy meter              │
 ├───────────────────────────────────────────────────────────────┤
-│ clock    hybrid logical clock with node-id tiebreak            │
+│ clock    hybrid logical clock (HLC reference + KAT)           │
 │ hash     SHA-256 content tags    rng  SplitMix64 / Xoshiro128++ │
 └───────────────────────────────────────────────────────────────┘
 ```
@@ -254,9 +256,9 @@ runs the same fleet on each so you can decide with numbers.
 ```
 csfl-sync/        the core crate        no_std, zero deps   (src/*.rs, one module per layer)
 csfl-sim/         deterministic fleet simulator (loss, bursts, RX duty cycle, mobility, energy)
-csfl-cli/         `csfl` command-line tool  (encode/decode/frames/airtime/links/sim)
+csfl-cli/         `csfl` command-line tool  (encode/decode/frames/airtime/links/sim/hlc)
 examples/         runnable examples
-docs/             PROTOCOL · RADIO · SCHEDULE · RECIPES · PERSISTENCE · NRF52 · AUTH · SIGNING · SIMULATION-RESULTS
+docs/             PROTOCOL · RADIO · SCHEDULE · RECIPES · PERSISTENCE · NRF52 · AUTH · SIGNING · NOSTD · SIMULATION-RESULTS
 examples/         two_nodes (lossy exchange) · persist (snapshot, corrupt, restore)
 tools/            gen_vectors.py — regenerates every reference vector the tests assert
                   gen_signing_vectors.py — independent Python reference for SHA-512 / Ed25519

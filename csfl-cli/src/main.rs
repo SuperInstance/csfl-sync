@@ -10,12 +10,15 @@
 //! csfl sim <scenario> [--seed N] [--json]           run a simulator scenario
 //! csfl sim-sweep loss|rx|links|schedule|recipes [--seed N] [--json]  parameter sweeps
 //! csfl links                                        list link profiles
+//! csfl hlc now|stamp|seq|compare|wire …             hybrid logical clock helpers
 //! ```
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use csfl_sim::scenarios;
+use csfl_sync::clock::{Hlc, MAX_PHYSICAL_MS};
 use csfl_sync::fountain::{Decoder, Encoder, Ingest, MAX_BLOCKS};
 use csfl_sync::hash::sha256;
 use csfl_sync::link::{self, LinkProfile};
@@ -70,6 +73,25 @@ const HELP: &str = "csfl — csfl-sync tools
   csfl sim-sweep <loss|rx|links|schedule|recipes> [--seed N] [--json]
       schedule: scheduled listening at 10/5/2/1 % duty, drift 0 and 50 ppm
       recipes: the same object workload at recipe share 0, 25, 50 and 100 %
+  csfl hlc now|stamp|seq|compare|wire
+      Hybrid logical clock helpers (csfl-sync is the account's HLC reference;
+      wire spec + KAT schema csfl-hlc-kat/v1 in the clock module docs).
+";
+
+const HLC_HELP: &str = "csfl hlc — hybrid logical clock helpers (reference: csfl-sync clock module)
+
+  csfl hlc now [--node N]
+      Stamp the current unix time: prints '<phys>.<logical>@<node>', the raw
+      wall (dec/hex) and the 12-byte canonical wire encoding (hex).
+  csfl hlc stamp --phys MS [--logical L] [--node N]
+      Canonical stamp from explicit parts (no system clock; KAT-friendly).
+  csfl hlc seq --phys MS [--count N] [--node N]
+      N strictly increasing stamps at one physical millisecond (default 4).
+  csfl hlc compare A B
+      Order two '<phys>.<logical>@<node>' stamps: which is newer (the LWW
+      winner) and both wire encodings.
+  csfl hlc wire <24 hex chars>
+      Decode a 12-byte wire encoding (wall u64 LE, node u32 LE).
 ";
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -81,6 +103,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("links") => cmd_links(),
         Some("sim") => cmd_sim(&args[1..]),
         Some("sim-sweep") => cmd_sweep(&args[1..]),
+        Some("hlc") => cmd_hlc(&args[1..]),
         _ => {
             eprint!("{HELP}");
             Ok(())
@@ -458,7 +481,9 @@ fn cmd_airtime(args: &[String]) -> Result<(), String> {
 
 fn cmd_links() -> Result<(), String> {
     println!("{:<20} {:>8} {:>6} {:>12} {:>14} {:>10}", "link", "app B", "block", "full-frame µs", "raw bit/s", "duty ‰");
-    for p in link::PROFILES {
+    // The CLI builds csfl-sync with `canfd`, so the opt-in CAN FD profile is
+    // listed after the eight shipped radio profiles.
+    for p in link::PROFILES.into_iter().chain([link::CAN_FD_500K_2M]) {
         let full = p.airtime_us(p.app_bytes as usize);
         println!(
             "{:<20} {:>8} {:>6} {:>12} {:>14} {:>10}",
@@ -522,6 +547,125 @@ fn cmd_sweep(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// hlc
+// ---------------------------------------------------------------------------
+
+/// Parse a numeric flag (`--phys`, `--count`, …) as u64.
+fn num_flag(args: &[String], name: &str) -> Result<Option<u64>, String> {
+    match flag(args, name) {
+        None => Ok(None),
+        Some(v) => v.parse::<u64>().map(Some).map_err(|_| format!("bad {name}: {v:?}")),
+    }
+}
+
+/// `--node` as u32, default 0.
+fn node_flag(args: &[String]) -> Result<u32, String> {
+    let n = num_flag(args, "--node")?.unwrap_or(0);
+    u32::try_from(n).map_err(|_| "--node must fit in u32".into())
+}
+
+/// The canonical rendering of one stamp: display form, raw wall, node, wire.
+fn render_stamp(h: Hlc) -> String {
+    format!(
+        "stamp  {h}\nwall   {} (0x{:016x})\nnode   {}\nwire   {}",
+        h.wall,
+        h.wall,
+        h.node,
+        hex(&h.to_wire())
+    )
+}
+
+/// `count` strictly increasing stamps at one physical millisecond.
+fn seq_stamps(phys_ms: u64, count: usize, node: u32) -> Vec<Hlc> {
+    let mut c = Hlc::new(node);
+    (0..count).map(|_| c.now(phys_ms)).collect()
+}
+
+/// The canonical rendering of a stamp comparison.
+fn render_compare(a: Hlc, b: Hlc) -> String {
+    use core::cmp::Ordering;
+    let op = match a.cmp(&b) {
+        Ordering::Less => "<",
+        Ordering::Equal => "==",
+        Ordering::Greater => ">",
+    };
+    let newer = match (a.is_newer_than(b), b.is_newer_than(a)) {
+        (true, false) => format!("{a} is newer (the LWW winner)"),
+        (false, true) => format!("{b} is newer (the LWW winner)"),
+        _ => "neither is newer (identical stamps)".to_string(),
+    };
+    format!(
+        "A      {a}\nB      {b}\nA {op} B\n{newer}\nwire A {}\nwire B {}",
+        hex(&a.to_wire()),
+        hex(&b.to_wire())
+    )
+}
+
+fn cmd_hlc(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("now") => {
+            let node = node_flag(args)?;
+            let phys = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_millis() as u64;
+            let h = Hlc::new(node).now(phys);
+            println!("phys   {phys} ms since the unix epoch");
+            println!("{}", render_stamp(h));
+            Ok(())
+        }
+        Some("stamp") => {
+            let phys = num_flag(args, "--phys")?.ok_or("stamp needs --phys MS")?;
+            let logical = num_flag(args, "--logical")?.unwrap_or(0);
+            let logical = u16::try_from(logical).map_err(|_| "--logical must fit in 16 bits")?;
+            let node = node_flag(args)?;
+            if phys > MAX_PHYSICAL_MS {
+                eprintln!("note: --phys exceeds the 47-bit field; masked to {}", phys & MAX_PHYSICAL_MS);
+            }
+            println!("{}", render_stamp(Hlc::from_parts(phys, logical, node)));
+            Ok(())
+        }
+        Some("seq") => {
+            let phys = num_flag(args, "--phys")?.ok_or("seq needs --phys MS")?;
+            let count = num_flag(args, "--count")?.unwrap_or(4) as usize;
+            if count == 0 || count > 4096 {
+                return Err("--count must be 1..=4096".into());
+            }
+            let node = node_flag(args)?;
+            for (i, h) in seq_stamps(phys, count, node).iter().enumerate() {
+                println!("{i:>4}  {h}  wire {}", hex(&h.to_wire()));
+            }
+            Ok(())
+        }
+        Some("compare") => {
+            let rest = &args[1..];
+            let err = || "compare needs two stamps: csfl hlc compare '<phys>.<logical>@<node>' '<phys>.<logical>@<node>'".to_string();
+            let a = rest.first().ok_or_else(err)?;
+            let b = rest.get(1).ok_or_else(err)?;
+            let hint = |s: &str| format!("cannot parse {s:?}: expected <phys>.<logical:5 digits>@<node>");
+            let a = Hlc::parse_display(a).ok_or_else(|| hint(a))?;
+            let b = Hlc::parse_display(b).ok_or_else(|| hint(b))?;
+            println!("{}", render_compare(a, b));
+            Ok(())
+        }
+        Some("wire") => {
+            let s = args.get(1).ok_or("wire needs 24 hex characters (12 bytes)")?;
+            let bytes = unhex(s)?;
+            let arr: [u8; 12] = bytes
+                .try_into()
+                .map_err(|_| "wire encoding is exactly 12 bytes (24 hex characters)".to_string())?;
+            println!("{}", render_stamp(Hlc::from_wire(arr)));
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown hlc subcommand '{other}'\n\n{HLC_HELP}")),
+        None => {
+            eprint!("{HLC_HELP}");
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -623,6 +767,49 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         r.expect("reassemble should succeed");
         assert_eq!(got.expect("output file should exist"), body);
+    }
+
+    /// `csfl hlc` renderers must agree with the frozen KAT fixture
+    /// (tests/kat/hlc-kat-v1.json in the lib crate, schema csfl-hlc-kat/v1).
+    #[test]
+    fn hlc_renderers_match_the_kat_fixture() {
+        let h = Hlc::from_parts(1000, 0, 7);
+        let s = render_stamp(h);
+        assert!(s.contains("1000.00000@7"), "{s}");
+        assert!(s.contains("wall   65536000"), "{s}");
+        assert!(s.contains("0000e8030000000007000000"), "{s}");
+        let max = Hlc { wall: (MAX_PHYSICAL_MS << 16) | 65535, node: u32::MAX };
+        assert!(render_stamp(max).contains("ffffffffffffff7fffffffff"), "{}", render_stamp(max));
+        // compare vectors (cmp-13: node breaks the tie; cmp-14: wall beats node).
+        let (a, b) = (Hlc::from_parts(100, 0, 7), Hlc::from_parts(100, 0, 9));
+        let c = render_compare(a, b);
+        assert!(c.contains("A < B"), "{c}");
+        assert!(c.contains("100.00000@9 is newer"), "{c}");
+        let c = render_compare(Hlc::from_parts(100, 1, 1), b);
+        assert!(c.contains("A > B"), "{c}");
+        assert!(c.contains("100.00001@1 is newer"), "{c}");
+        let c = render_compare(a, a);
+        assert!(c.contains("A == B") && c.contains("neither is newer"), "{c}");
+    }
+
+    #[test]
+    fn hlc_seq_is_strictly_increasing() {
+        let s = seq_stamps(1000, 4, 1);
+        assert!(s.windows(2).all(|p| p[0] < p[1]));
+        let walls: Vec<u64> = s.iter().map(|h| h.wall).collect();
+        // Fixture vector seq-09: four stamps in one millisecond.
+        assert_eq!(walls, vec![65536000, 65536001, 65536002, 65536003]);
+        assert_eq!(s[3].logical(), 3);
+    }
+
+    #[test]
+    fn hlc_wire_decode_round_trips() {
+        let h = Hlc::from_parts(1700000000000, 42, 7);
+        let bytes = h.to_wire().to_vec();
+        let arr: [u8; 12] = bytes.clone().try_into().unwrap();
+        assert_eq!(Hlc::from_wire(arr), h);
+        assert_eq!(hex(&bytes).len(), 24);
+        assert_eq!(unhex(&hex(&bytes)).unwrap(), bytes);
     }
 
     /// A malformed or truncated manifest must be refused, never silently

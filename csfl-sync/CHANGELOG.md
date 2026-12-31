@@ -5,6 +5,65 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 During `0.x` releases, minor versions may break the API.
 
+## [0.3.0] - 2026-12-30
+
+Semver note: **additive** — no 0.2.0 API was removed or changed in meaning.
+Additions: `clock::{WIRE_LEN, Hlc::to_wire, Hlc::from_wire,
+Hlc::parse_display}`; `link::{Phy::CanFd, CAN_FD_500K_2M, canfd_airtime_us}`
+and the `canfd` feature (all opt-in — `link::PROFILES` keeps its
+`[LinkProfile; 8]` type, and `Phy::CanFd` only exists with the feature on,
+so exhaustive downstream matches on `Phy` are unaffected by default); the
+`csfl hlc` CLI subcommand; two new test files.
+
+### Added — HLC consolidation (the account's reference clock)
+
+- `clock` module docs now carry the **normative wire-format spec**: the
+  canonical 12-byte little-endian stamp (`wall:u64 = physical_ms << 16 |
+  logical`, then `node:u32`), how it maps onto `Record`/`Beacon`/`Index`
+  frames, and the human-readable `<phys>.<logical:5>@<node>` form.
+- Frozen KAT fixture `tests/kat/hlc-kat-v1.json`, schema **`csfl-hlc-kat/v1`**,
+  **45 vectors** (`from_parts`, `now`, `now_seq`, `observe`, `compare`,
+  `display`, `parse_display`, `wire`), verified by `tests/hlc_kat.rs` with a
+  zero-dependency JSON reader; regenerable only via its `#[ignore]`d
+  generator test.
+- Comparison notes in the `clock` docs vs the account's other two HLC
+  implementations — `bare-lattice`'s `HlcWord` (packed u32, 28-bit ms +
+  4-bit counter, no node tie-break) and `plato-room-core`'s `hlc::Hlc`
+  (u64 ms + saturating u16 counter, no node tie-break) — cited, not
+  depended upon. Per `parallel-lineage-convergence.md` §61 this clock is now
+  the consolidation reference (KAT set frozen across implementations).
+- New API: `Hlc::to_wire`, `Hlc::from_wire`, `Hlc::parse_display`,
+  `clock::WIRE_LEN`.
+- `csfl hlc` CLI subcommand (`now`, `stamp`, `seq`, `compare`, `wire`) —
+  stamp-generation and comparison helpers for other crates' authors.
+
+### Added — CAN FD link profile (feature `canfd`, off by default)
+
+- `link::CAN_FD_500K_2M`: 64-byte SDU matching
+  [`bare-lattice`](https://github.com/SuperInstance/bare-lattice)'s 64-byte
+  CAN frames (prior art: `grok-l3-crdt-edge-attestation.md` §5 item 2),
+  resolved by `profile_by_name("canfd-500k-2m")`; droplets ride it with
+  32-byte blocks.
+- `link::canfd_airtime_us`: deterministic worst-case-bit-stuffing airtime
+  model per the ISO 11898-1:2015 frame format, frozen by KAT vectors
+  (64 B at 500k/2M = 406 µs; 8 B at 1M/2M = 90 µs; 0 B = 50 µs).
+- `csfl links` lists the CAN FD profile (the CLI builds with `canfd`).
+
+### Added — no_std hardening for real targets
+
+- `docs/NOSTD.md`: per-module no_std matrix (all 20+1 modules are
+  `core`-only; `csfl-sim`/`csfl-cli`/`examples` need `std` and never ship),
+  measured `thumbv7em-none-eabihf` release builds — **all four feature
+  combinations pass with zero warnings** (rustc 1.100.1) — memory posture,
+  and the remaining STM32U585-via-Bridge-RPC work items (`csfl-020-plan.md`
+  §5: the UNO Q takes the host-side witness role).
+
+### Added — quest 420 regression lock
+
+- `tests/limits.rs`: golden wire-frame vectors from quest 420 r2-t1
+  (`cli_surface.txt`) — exact beacon/record/want bytes frozen so the frame
+  encoding cannot drift silently.
+
 ## [0.2.0] - 2026-12-30
 
 ### Breaking

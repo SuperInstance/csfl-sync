@@ -12,6 +12,20 @@
 //! FRMPayload budget (`M` minus 13 bytes of LoRaWAN header/MIC). **Verify both
 //! against your region and device** before relying on them; regional plans
 //! differ.
+//!
+//! ## CAN FD (`canfd` feature)
+//!
+//! The optional `canfd` feature adds [`CAN_FD_500K_2M`]: a 64-byte SDU profile
+//! matching the frame size of
+//! [`bare-lattice`](https://github.com/SuperInstance/bare-lattice)'s 64-byte
+//! CAN codec, so a csfl-sync node and a bare-lattice bus can share one wire
+//! (fleet research note `grok-l3-crdt-edge-attestation.md` §5, item 2). The
+//! airtime model ([`canfd_airtime_us`]) follows the ISO 11898-1:2015 frame
+//! format with *worst-case* bit stuffing — deterministic and deliberately
+//! pessimistic for duty/energy budgeting; a typical frame is ~25 % shorter.
+//! The profile is opt-in and **not** part of [`PROFILES`], so the shipped
+//! array keeps its `[LinkProfile; 8]` type; [`profile_by_name`] resolves it
+//! when the feature is on.
 
 /// Physical-layer parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +55,15 @@ pub enum Phy {
         preamble_syms: u8,
         /// Low-data-rate optimization (mandatory for SF11/SF12 at 125 kHz).
         low_data_rate_opt: bool,
+    },
+    /// CAN FD (feature `canfd`): classic-CAN arbitration rate plus a faster
+    /// data phase, per ISO 11898-1:2015.
+    #[cfg(feature = "canfd")]
+    CanFd {
+        /// Nominal (arbitration-phase) bit rate in bit/s (typically 500 kbit/s).
+        nominal_bps: u32,
+        /// Data-phase bit rate in bit/s (typically 2–8 Mbit/s).
+        data_bps: u32,
     },
 }
 
@@ -100,6 +123,8 @@ impl LinkProfile {
                 low_data_rate_opt,
                 app_bytes,
             ),
+            #[cfg(feature = "canfd")]
+            Phy::CanFd { nominal_bps, data_bps } => canfd_airtime_us(nominal_bps, data_bps, app_bytes),
         }
     }
 
@@ -108,6 +133,8 @@ impl LinkProfile {
         match self.phy {
             Phy::Ble { us_per_byte, .. } => 8_000_000 / us_per_byte,
             Phy::Lora { sf, bw_hz, .. } => (bw_hz * sf as u32) >> sf,
+            #[cfg(feature = "canfd")]
+            Phy::CanFd { data_bps, .. } => data_bps,
         }
     }
 }
@@ -140,6 +167,44 @@ pub const fn lora_airtime_us(
     let payload_symb = 8 + (num + den - 1) / den * (cr as u64 + 4);
     preamble_us + payload_symb * t_sym_us
 }
+
+/// CAN FD airtime in microseconds: a deterministic worst-case-bit-stuffing
+/// model of the ISO 11898-1:2015 frame format (11-bit base identifier, BRS
+/// set, one frame, no retransmission).
+///
+/// * Nominal-rate bits: `SOF(1) ID(11) RRS(1) IDE(1) FDF(1) res(1) BRS(1) =
+///   17` stuffed-region bits (worst case `⌊(17−1)/4⌋ = 4` stuff bits) plus
+///   the never-stuffed tail `ACK slot+delimiter(2) EOF(7) IFS(3) = 12`.
+/// * Data-rate bits: `DLC(4) + 8·payload + stuff-count field (6 if payload
+///   ≤ 16 else 7) + CRC (17 if payload ≤ 16 else 21)`, worst-case stuffing
+///   `⌊(L−1)/4⌋` over that region, plus the 1-bit CRC delimiter.
+///
+/// Pessimistic by design: duty-cycle and energy budgets computed from it are
+/// upper bounds. Frozen by the KAT vectors in this module's tests.
+#[cfg(feature = "canfd")]
+pub const fn canfd_airtime_us(nominal_bps: u32, data_bps: u32, payload_len: usize) -> u64 {
+    let nominal_bits: u64 = 17 + 4 + 12;
+    let crc: u64 = if payload_len <= 16 { 17 } else { 21 };
+    let stuff_count_field: u64 = if payload_len <= 16 { 6 } else { 7 };
+    let l = 4 + 8 * payload_len as u64 + stuff_count_field + crc;
+    let data_bits = l + (l - 1) / 4 + 1;
+    nominal_bits * 1_000_000 / nominal_bps as u64 + data_bits * 1_000_000 / data_bps as u64
+}
+
+/// CAN FD at 500 kbit/s nominal + 2 Mbit/s data, 64-byte SDU — the frame size
+/// of `bare-lattice`'s 64-byte CAN codec (feature `canfd`; see the module
+/// docs). Current figures are rough transceiver-class estimates (TX ≈ 70 mA,
+/// RX ≈ 20 mA, sleep ≈ 5 µA); no regulatory duty cycle applies to a wired bus.
+#[cfg(feature = "canfd")]
+pub const CAN_FD_500K_2M: LinkProfile = LinkProfile {
+    name: "canfd-500k-2m",
+    app_bytes: 64,
+    phy: Phy::CanFd { nominal_bps: 500_000, data_bps: 2_000_000 },
+    tx_ma: 70,
+    rx_ma: 20,
+    sleep_ua: 5,
+    duty_cycle_permille: 0,
+};
 
 /// BLE legacy advertising: 31-byte AdvData, 1M PHY. Fits a Beacon only.
 pub const BLE_LEGACY_ADV: LinkProfile = LinkProfile {
@@ -243,8 +308,13 @@ pub const PROFILES: [LinkProfile; 8] = [
     LORA_US915_DR2,
 ];
 
-/// Look up a profile by name.
+/// Look up a profile by name. With the `canfd` feature this also resolves
+/// [`CAN_FD_500K_2M`], which is deliberately not part of [`PROFILES`].
 pub fn profile_by_name(name: &str) -> Option<LinkProfile> {
+    #[cfg(feature = "canfd")]
+    if name == CAN_FD_500K_2M.name {
+        return Some(CAN_FD_500K_2M);
+    }
     PROFILES.iter().copied().find(|p| p.name == name)
 }
 
@@ -312,5 +382,43 @@ mod tests {
         assert_eq!(profile_by_name("nope"), None);
         assert_eq!(LORA_EU868_DR0.raw_bps(), 366, "SF12/BW125 raw = 12*125000/4096");
         assert_eq!(BLE_EXT_ADV_LR.raw_bps(), 125_000);
+    }
+
+    /// CAN FD KAT vectors for the ISO 11898-1 worst-case-stuffing model:
+    ///
+    /// * 64 B at 500k/2M: nominal 33 bits → 66 µs; data region L = 4+512+7+21
+    ///   = 544, stuff ⌊543/4⌋ = 135, +1 delimiter = 680 bits → 340 µs; total
+    ///   406 µs.
+    /// * 8 B at 1M/2M: nominal 33 bits → 33 µs; L = 4+64+6+17 = 91, stuff 22,
+    ///   +1 = 114 bits → 57 µs; total 90 µs.
+    #[cfg(feature = "canfd")]
+    #[test]
+    fn canfd_airtime_kat_vectors() {
+        assert_eq!(canfd_airtime_us(500_000, 2_000_000, 64), 406);
+        assert_eq!(canfd_airtime_us(1_000_000, 2_000_000, 8), 90);
+        // Zero payload is still a well-defined frame: L = 4+0+6+17 = 27,
+        // stuff 6, +1 delimiter = 34 data bits → 17 µs; nominal 33 µs.
+        assert_eq!(canfd_airtime_us(1_000_000, 2_000_000, 0), 50);
+        // Monotonic in payload, and faster phases are cheaper.
+        assert!(canfd_airtime_us(500_000, 2_000_000, 64) > canfd_airtime_us(500_000, 2_000_000, 32));
+        assert!(canfd_airtime_us(500_000, 4_000_000, 64) < canfd_airtime_us(500_000, 2_000_000, 64));
+    }
+
+    #[cfg(feature = "canfd")]
+    #[test]
+    fn canfd_profile_shape() {
+        let p = profile_by_name("canfd-500k-2m").expect("canfd profile resolves by name");
+        assert_eq!(p, CAN_FD_500K_2M);
+        assert_eq!(p.app_bytes, 64, "bare-lattice-compatible 64-byte SDU");
+        assert_eq!(p.block_size(), 32, "droplet overhead leaves 40 bytes; 32 is the largest canonical block");
+        assert_eq!(p.duty_cycle_permille, 0);
+        assert_eq!(p.raw_bps(), 2_000_000);
+        assert_eq!(p.airtime_us(64), canfd_airtime_us(500_000, 2_000_000, 64));
+        // Opt-in: the shipped array keeps its eight radio profiles.
+        assert_eq!(PROFILES.len(), 8);
+        assert!(!PROFILES.contains(&CAN_FD_500K_2M));
+        // A 32-byte-block droplet frame (24 B overhead + 32 B block = 56 B)
+        // fits the 64-byte SDU.
+        assert!(crate::wire::droplet_capacity(64) >= 32);
     }
 }

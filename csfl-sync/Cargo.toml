@@ -22,6 +22,11 @@ std = []
 # Ed25519 public-key signatures (RFC 8032) + SHA-512, for a signed mode.
 # Off by default: it costs a few KiB of flash, which not every node needs.
 signing = []
+# CAN FD link profile (64-byte SDU, ISO 11898-1 bit-timing model) — the bridge
+# to bare-lattice's 64-byte CAN frames. Off by default: it adds a `Phy`
+# variant, so downstream exhaustive matches on `link::Phy` see it only when
+# they opt in.
+canfd = []
 
 [dependencies]
 # Intentionally empty. The core is `core`-only: no serde, no rand, no heapless, no libm.

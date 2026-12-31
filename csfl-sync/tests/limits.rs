@@ -10,6 +10,7 @@
 
 use csfl_sync::fountain::{Decoder, Encoder, FountainError, Ingest, MAX_BLOCKS};
 use csfl_sync::link;
+use csfl_sync::store::MergeOp;
 use csfl_sync::wire;
 use csfl_sync::Tag;
 
@@ -117,6 +118,27 @@ fn sixty_three_kib_object_roundtrips() {
     // The 420 contract: RT_OK_63K.
     let b = body(63 * 1024);
     assert_eq!(roundtrip(&b, 192).expect("63 KiB must roundtrip"), b);
+}
+
+/// Quest 420 (r2-t1, `cli_surface.txt`) captured the exact frame bytes the
+/// `csfl frames` demo inputs produce. Freezing them here locks the wire
+/// format — header layout, field order, CRC — against silent drift: any
+/// change to `wire::build_*` encoding breaks this test.
+#[test]
+fn golden_frames_from_quest_420_are_frozen() {
+    fn hexstr(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+    let mut buf = [0u8; 260];
+    let n = wire::build_beacon(&mut buf, 42, 1_700_000_000_000, 0x1234_5678_9ABC_DEF0).unwrap();
+    assert_eq!(hexstr(&buf[..n]), "1000002a0000000068e5cf8b010000f0debc9a78563412cc3d");
+    assert!(wire::parse(&buf[..n]).is_ok());
+    let n = wire::build_record(&mut buf, 42, 0x1001, 1_700_000_000_000u64 << 16, MergeOp::Or, &[0b1011_0101], wire::TTL_DEFAULT).unwrap();
+    assert_eq!(hexstr(&buf[..n]), "1182032a000000011000000000000000000068e5cf8b0101b569b4");
+    assert!(wire::parse(&buf[..n]).is_ok());
+    let (n, _) = wire::build_want(&mut buf, 42, &[0x1003, 0x1004, 0x1005], wire::TTL_DEFAULT).unwrap();
+    assert_eq!(hexstr(&buf[..n]), "1400032a00000003031000000000000004100000000000000510000000000000a6a4");
+    assert!(wire::parse(&buf[..n]).is_ok());
 }
 
 #[test]
