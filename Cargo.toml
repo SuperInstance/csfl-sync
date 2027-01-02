@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.87"
 name = "csfl-sync"
-version = "0.3.1"
+version = "0.3.2"
 authors = ["SuperInstance"]
 build = false
 autolib = false

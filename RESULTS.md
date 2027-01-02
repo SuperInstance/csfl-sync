@@ -3,7 +3,7 @@
 Date: 2027-01-01. Scope: packaging, restored `rust-version`, and
 behavior-preserving fmt/clippy repair. PRE-REGISTRATION sha256
 `214cdcbf5e7caaaa538bd976e55e06f99202ce807189580b8ad873421f67a5f6`.
-No new kills. Nothing published.
+No new kills. Nothing published in that packaging session. Subsequently published on crates.io (max 0.3.1 at this prose correction).
 
 ## What changed
 
